@@ -1,6 +1,14 @@
 package in.indusapps.store;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -37,12 +45,17 @@ public class MainActivity extends Activity {
     private WebView webView;
     private ProgressBar progressBar;
     private long downloadId = -1;
+    private AlertDialog downloadDialog;
+    private ProgressBar downloadBar;
+    private TextView downloadText;
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
     private final BroadcastReceiver downloadReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
             if (id != downloadId) return;
+            if (downloadDialog != null) downloadDialog.dismiss();
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
             Uri uri = dm.getUriForDownloadedFile(id);
             if (uri == null) {
@@ -132,9 +145,19 @@ public class MainActivity extends Activity {
                 request.setDestinationInExternalPublicDir(
                         Environment.DIRECTORY_DOWNLOADS, fileName);
                 request.setMimeType("application/vnd.android.package-archive");
+                if (Build.VERSION.SDK_INT >= 26
+                        && !getPackageManager().canRequestPackageInstalls()) {
+                    Toast.makeText(MainActivity.this,
+                            "Allow INDUS APPS to install apps, then tap Install again.",
+                            Toast.LENGTH_LONG).show();
+                    Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(settings);
+                    return;
+                }
                 DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
                 downloadId = dm.enqueue(request);
-                Toast.makeText(MainActivity.this, "Downloading…", Toast.LENGTH_SHORT).show();
+                showDownloadProgress(fileName);
             }
         });
 
@@ -152,6 +175,68 @@ public class MainActivity extends Activity {
         } else {
             webView.loadUrl(STORE_URL);
         }
+    }
+
+
+    private void showDownloadProgress(String fileName) {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        layout.setPadding(pad, pad, pad, pad);
+        downloadText = new TextView(this);
+        downloadText.setText("Starting download…");
+        downloadBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        downloadBar.setMax(100);
+        layout.addView(downloadText);
+        layout.addView(downloadBar);
+        downloadDialog = new AlertDialog.Builder(this)
+                .setTitle("Downloading")
+                .setView(layout)
+                .setCancelable(false)
+                .setNegativeButton("Cancel", (d, w) -> {
+                    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                    if (downloadId != -1) dm.remove(downloadId);
+                    downloadId = -1;
+                })
+                .create();
+        downloadDialog.show();
+        pollDownload();
+    }
+
+    private void pollDownload() {
+        handler.postDelayed(() -> {
+            if (downloadId == -1 || downloadDialog == null || !downloadDialog.isShowing()) return;
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            Cursor c = dm.query(new DownloadManager.Query().setFilterById(downloadId));
+            if (c != null && c.moveToFirst()) {
+                int status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                long done = c.getLong(c.getColumnIndexOrThrow(
+                        DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                long total = c.getLong(c.getColumnIndexOrThrow(
+                        DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    downloadText.setText("Download complete. Opening installer…");
+                    downloadBar.setProgress(100);
+                } else if (status == DownloadManager.STATUS_FAILED) {
+                    downloadDialog.dismiss();
+                    Toast.makeText(this, "Download failed. Check your internet and try again.",
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    if (total > 0) {
+                        int pct = (int) (done * 100 / total);
+                        downloadBar.setProgress(pct);
+                        downloadText.setText(pct + "%  ·  "
+                                + String.format("%.1f", done / 1048576.0) + " MB of "
+                                + String.format("%.1f", total / 1048576.0) + " MB");
+                    } else {
+                        downloadText.setText(String.format("%.1f", done / 1048576.0)
+                                + " MB downloaded…");
+                    }
+                    pollDownload();
+                }
+            }
+            if (c != null) c.close();
+        }, 500);
     }
 
     @Override
