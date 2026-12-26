@@ -27,6 +27,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.JavascriptInterface;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
 import android.widget.Toast;
@@ -55,7 +56,6 @@ public class MainActivity extends Activity {
         public void onReceive(Context context, Intent intent) {
             long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
             if (id != downloadId) return;
-            if (downloadDialog != null) downloadDialog.dismiss();
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
             Uri uri = dm.getUriForDownloadedFile(id);
             if (uri == null) {
@@ -77,6 +77,58 @@ public class MainActivity extends Activity {
             }
         }
     };
+
+
+    /** Bridge the store website calls when running inside this app. */
+    public class IndusBridge {
+        @JavascriptInterface
+        public void install(String url, String slug) {
+            runOnUiThread(() -> startDownload(url, slug));
+        }
+        @JavascriptInterface
+        public void cancelDownload() {
+            runOnUiThread(() -> {
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (downloadId != -1) dm.remove(downloadId);
+                downloadId = -1;
+                notifyWeb("cancelled", 0, 0, 0);
+            });
+        }
+    }
+
+    private String currentSlug = "";
+
+    private void notifyWeb(String state, int pct, long done, long total) {
+        String js = "window.onIndusDownload && window.onIndusDownload("
+                + "'" + currentSlug + "','" + state + "'," + pct + ","
+                + (done / 1048576.0) + "," + (total / 1048576.0) + ")";
+        webView.evaluateJavascript(js, null);
+    }
+
+    private void startDownload(String url, String slug) {
+        currentSlug = slug == null ? "" : slug;
+        if (Build.VERSION.SDK_INT >= 26
+                && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "Allow INDUS APPS to install apps, then tap Install again.",
+                    Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName())));
+            notifyWeb("cancelled", 0, 0, 0);
+            return;
+        }
+        String fileName = (currentSlug.isEmpty() ? "app" : currentSlug) + ".apk";
+        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+        request.setTitle(fileName);
+        request.setDescription("Downloading from INDUS APPS Store");
+        request.setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+        request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+        request.setMimeType("application/vnd.android.package-archive");
+        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        downloadId = dm.enqueue(request);
+        notifyWeb("downloading", 0, 0, 0);
+        pollDownload();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -138,33 +190,12 @@ public class MainActivity extends Activity {
             }
         });
 
+        webView.addJavascriptInterface(new IndusBridge(), "INDUSApp");
         webView.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent, String contentDisposition,
                                         String mimeType, long contentLength) {
-                String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
-                if (!fileName.toLowerCase().endsWith(".apk")) fileName = fileName + ".apk";
-                DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-                request.setTitle(fileName);
-                request.setDescription("Downloading from INDUS APPS Store");
-                request.setNotificationVisibility(
-                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                request.setDestinationInExternalPublicDir(
-                        Environment.DIRECTORY_DOWNLOADS, fileName);
-                request.setMimeType("application/vnd.android.package-archive");
-                if (Build.VERSION.SDK_INT >= 26
-                        && !getPackageManager().canRequestPackageInstalls()) {
-                    Toast.makeText(MainActivity.this,
-                            "Allow INDUS APPS to install apps, then tap Install again.",
-                            Toast.LENGTH_LONG).show();
-                    Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:" + getPackageName()));
-                    startActivity(settings);
-                    return;
-                }
-                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                downloadId = dm.enqueue(request);
-                showDownloadProgress(fileName);
+                startDownload(url, "");
             }
         });
 
@@ -185,34 +216,9 @@ public class MainActivity extends Activity {
     }
 
 
-    private void showDownloadProgress(String fileName) {
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (20 * getResources().getDisplayMetrics().density);
-        layout.setPadding(pad, pad, pad, pad);
-        downloadText = new TextView(this);
-        downloadText.setText("Starting download…");
-        downloadBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        downloadBar.setMax(100);
-        layout.addView(downloadText);
-        layout.addView(downloadBar);
-        downloadDialog = new AlertDialog.Builder(this)
-                .setTitle("Downloading")
-                .setView(layout)
-                .setCancelable(false)
-                .setNegativeButton("Cancel", (d, w) -> {
-                    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                    if (downloadId != -1) dm.remove(downloadId);
-                    downloadId = -1;
-                })
-                .create();
-        downloadDialog.show();
-        pollDownload();
-    }
-
     private void pollDownload() {
         handler.postDelayed(() -> {
-            if (downloadId == -1 || downloadDialog == null || !downloadDialog.isShowing()) return;
+            if (downloadId == -1) return;
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
             Cursor c = dm.query(new DownloadManager.Query().setFilterById(downloadId));
             if (c != null && c.moveToFirst()) {
@@ -222,23 +228,14 @@ public class MainActivity extends Activity {
                 long total = c.getLong(c.getColumnIndexOrThrow(
                         DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
                 if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                    downloadText.setText("Download complete. Opening installer…");
-                    downloadBar.setProgress(100);
+                    notifyWeb("installing", 100, done, total);
                 } else if (status == DownloadManager.STATUS_FAILED) {
-                    downloadDialog.dismiss();
+                    notifyWeb("failed", 0, done, total);
                     Toast.makeText(this, "Download failed. Check your internet and try again.",
                             Toast.LENGTH_LONG).show();
                 } else {
-                    if (total > 0) {
-                        int pct = (int) (done * 100 / total);
-                        downloadBar.setProgress(pct);
-                        downloadText.setText(pct + "%  ·  "
-                                + String.format("%.1f", done / 1048576.0) + " MB of "
-                                + String.format("%.1f", total / 1048576.0) + " MB");
-                    } else {
-                        downloadText.setText(String.format("%.1f", done / 1048576.0)
-                                + " MB downloaded…");
-                    }
+                    int pct = total > 0 ? (int) (done * 100 / total) : 0;
+                    notifyWeb("downloading", pct, done, total);
                     pollDownload();
                 }
             }
