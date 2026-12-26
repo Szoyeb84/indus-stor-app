@@ -116,7 +116,14 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
                 String host = url.getHost();
-                // Store pages and sign-in stay inside the app.
+                // Store pages, sign-in and APK downloads stay inside the app.
+                // Downloads must never escape to Chrome: the download listener
+                // below handles them with in-app progress, like Play Store.
+                String urlText = url.toString().toLowerCase();
+                if (urlText.contains("action=download") || urlText.endsWith(".apk")
+                        || (host != null && host.contains("backblazeb2"))) {
+                    return false;
+                }
                 if (host != null && (host.equals(STORE_HOST)
                         || host.endsWith(".supabase.co")
                         || host.equals("accounts.google.com"))) {
